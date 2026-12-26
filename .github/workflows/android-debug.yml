@@ -6,6 +6,7 @@ on:
       - main
       - feature/ai-native-foundation
       - audit/phase-1-1-safe-foundation
+      - feature/levtor-simplification
   pull_request:
     branches:
       - main
