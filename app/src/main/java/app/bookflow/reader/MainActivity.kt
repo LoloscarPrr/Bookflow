@@ -26,6 +26,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -89,7 +90,18 @@ private fun BookFlowApp() {
         CrashReporter.setLayoutClass(layout.layoutClass.name.lowercase())
     }
 
-    MaterialTheme {
+    val levtorColors = darkColorScheme(
+        primary = Color(0xFFD7B56D),
+        onPrimary = Color(0xFF171717),
+        secondary = Color(0xFFC6A663),
+        background = Color(0xFF17191C),
+        onBackground = Color(0xFFECE6DA),
+        surface = Color(0xFF24272B),
+        onSurface = Color(0xFFECE6DA),
+        surfaceVariant = Color(0xFF303338),
+        outline = Color(0xFF9D8250),
+    )
+    MaterialTheme(colorScheme = levtorColors) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                 Box(
@@ -102,7 +114,7 @@ private fun BookFlowApp() {
                     if (openedBook != null) {
                         ReaderScreen(openedBook!!, layout) { openedBook = null }
                     } else {
-                        Scaffold(topBar = { TopAppBar(title = { Text("BookFlow") }) }) { padding ->
+                        Scaffold(topBar = { TopAppBar(title = { Text("Levtor") }) }) { padding ->
                             LibraryScreen(
                                 Modifier.padding(padding),
                                 importedBook,
@@ -139,13 +151,13 @@ private fun LibraryScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text("Tu biblioteca", style = MaterialTheme.typography.headlineMedium)
-        Text("Lectura · Narración local · IA", fontWeight = FontWeight.SemiBold)
+        Text("Lectura · narración · tranquilidad", fontWeight = FontWeight.SemiBold)
         Button(onClick = onImport, modifier = if (layout.isCompact) Modifier.fillMaxWidth() else Modifier) {
             Text("Importar libro")
         }
         if (book == null) {
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                Text("Importa un libro para leerlo o escucharlo sin gastar créditos.")
+                Text("Importa un libro para comenzar a leer.")
             }
         } else {
             Card(Modifier.fillMaxWidth().clickable { onOpen(book) }) {
@@ -185,7 +197,7 @@ private fun BookSummary(book: BookDocument, modifier: Modifier) {
         Spacer(Modifier.height(6.dp))
         Text(
             when {
-                book.isPdf -> "PDF · lectura + voz neuronal local"
+                book.isPdf -> "PDF · lectura y narración"
                 book.isDocx -> "DOCX · listo para leer y narrar"
                 book.isReadableText -> "TXT · listo para leer y narrar"
                 else -> "Documento importado"
@@ -258,7 +270,7 @@ private fun ReaderScreen(book: BookDocument, layout: BookFlowLayout, onBack: () 
                 loadStatus = "Este documento no contiene texto extraíble."
             } else {
                 val saved = store.loadNarrationOffset(book.uriString).coerceIn(0, narratable.length)
-                loadStatus = "Listo · voz neuronal local sin internet ni créditos."
+                loadStatus = "Listo para leer y escuchar."
                 NarrationPlaybackStateHolder.restoreIfInactive(book.uriString, saved, narratable.length, loadStatus)
             }
         } catch (error: CancellationException) {
