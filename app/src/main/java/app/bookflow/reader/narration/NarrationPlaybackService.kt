@@ -16,13 +16,13 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import app.bookflow.reader.core.data.BookSessionStore
 import app.bookflow.reader.core.data.DocumentTextLoader
-import app.bookflow.reader.core.data.OfflineNeuralVoiceRenderer
-import app.bookflow.reader.core.data.RuleBasedSceneDirector
 import app.bookflow.reader.core.diagnostics.CrashReporter
 import app.bookflow.reader.core.diagnostics.DiagnosticArea
 import app.bookflow.reader.core.domain.BookDocument
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,10 +35,13 @@ import kotlinx.coroutines.launch
 @UnstableApi
 class NarrationPlaybackService : MediaSessionService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val director = RuleBasedSceneDirector()
     private lateinit var player: ExoPlayer
     private lateinit var mediaSession: MediaSession
-    private lateinit var renderer: OfflineNeuralVoiceRenderer
+    private lateinit var synthesizer: AndroidSpeechSynthesizer
+    private lateinit var segments: SpeechSegments
+    private val filesByMediaId = mutableMapOf<String, File>()
+    private var checkpoint = 0
+    private var ticksSinceSave = 0
     private lateinit var loader: DocumentTextLoader
     private lateinit var store: BookSessionStore
     private var loadJob: Job? = null
@@ -56,7 +59,8 @@ class NarrationPlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         CrashReporter.initialize(applicationContext)
-        renderer = OfflineNeuralVoiceRenderer(applicationContext)
+        synthesizer = AndroidSpeechSynthesizer(applicationContext)
+        segments = SpeechSegments(File(cacheDir, "levtor-speech"))
         loader = DocumentTextLoader(applicationContext)
         store = BookSessionStore(applicationContext)
         player = ExoPlayer.Builder(this).build().apply {
@@ -76,7 +80,10 @@ class NarrationPlaybackService : MediaSessionService() {
         progressJob = serviceScope.launch {
             while (isActive) {
                 delay(PROGRESS_UPDATE_MS)
-                if (player.isPlaying) publishLiveProgress()
+                if (player.isPlaying) {
+                    publishLiveProgress()
+                    if (++ticksSinceSave >= 6) persistOffset(currentPlaybackOffset())
+                }
             }
         }
     }
@@ -97,7 +104,7 @@ class NarrationPlaybackService : MediaSessionService() {
         val prefs = getSharedPreferences("bookflow_audio_settings", MODE_PRIVATE)
         val speed = prefs.getFloat("speed", 0.9f).coerceIn(0.6f, 1.5f)
         val volume = prefs.getInt("volume", 50).coerceIn(0, 100)
-        player.setPlaybackSpeed(speed / 0.9f)
+        player.setPlaybackSpeed(speed)
         player.volume = (volume / 50f).coerceIn(0f, 1f)
         runCatching {
             if (enhancer == null && player.audioSessionId != C.AUDIO_SESSION_ID_UNSET) {
@@ -125,41 +132,37 @@ class NarrationPlaybackService : MediaSessionService() {
             return
         }
 
-        cancelPendingWork()
-        generationToken += 1
+        if (currentBook != null) persistOffset(currentPlaybackOffset())
+        resetSession()
         autoContinue = true
-        player.stop()
-        player.clearMediaItems()
-        chunksByMediaId.clear()
-        activeChunk = null
         currentBook = book
-        currentText = null
         nextChunkOffset = requested.coerceAtLeast(0)
+        persistOffset(nextChunkOffset)
         store.saveLastBook(book)
         updateState(
             NarrationPlaybackPhase.PREPARING,
             nextChunkOffset,
             0,
-            if (nextChunkOffset == 0) "Preparando voz neuronal local…" else "Recuperando tu narración…",
+            if (nextChunkOffset == 0) "Preparando la voz de Android…" else "Recuperando tu narración…",
         )
 
         val token = generationToken
         loadJob = serviceScope.launch {
             try {
-                val text = cleanNarratableText(loader.load(book))
+                val text = withContext(Dispatchers.Default) { cleanNarratableText(loader.load(book)) }
                 check(text.isNotBlank())
                 if (token != generationToken || !autoContinue) return@launch
                 currentText = text
                 nextChunkOffset = requested.coerceIn(0, text.length).let {
                     if (it >= text.length) 0 else it
                 }
-                if (requested >= text.length) store.saveNarrationOffset(uri, 0)
+                if (requested >= text.length) persistOffset(0)
                 loadJob = null
                 ensureQueue()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                failNarration(error)
+                if (token == generationToken) failNarration(error, DiagnosticArea.TEXT_IMPORT)
             }
         }
     }
@@ -168,7 +171,7 @@ class NarrationPlaybackService : MediaSessionService() {
         val text = currentText ?: return
         if (!autoContinue || queueJob?.isActive == true || nextChunkOffset >= text.length) return
         val token = generationToken
-        queueJob = serviceScope.launch {
+        queueJob = serviceScope.launch(start = CoroutineStart.LAZY) {
             try {
                 while (
                     autoContinue && token == generationToken && nextChunkOffset < text.length &&
@@ -181,24 +184,27 @@ class NarrationPlaybackService : MediaSessionService() {
                             NarrationPlaybackPhase.PREPARING,
                             chunk.start,
                             text.length,
-                            "Preparando voz neuronal local…",
+                            "Preparando la voz de Android…",
                         )
                     }
-                    val plan = director.createPlan(chunk.text)
-                    val segment = renderer.render(plan, plan.speakerId)
-                    if (!autoContinue || token != generationToken) return@launch
+                    val segment = segments.render(chunk.text, synthesizer::synthesize)
+                    if (!autoContinue || token != generationToken) {
+                        segment.delete()
+                        return@launch
+                    }
 
                     val mediaId = "narration-${token}-${chunk.start}-${chunk.end}"
+                    filesByMediaId[mediaId] = segment
                     chunksByMediaId[mediaId] = chunk
                     nextChunkOffset = chunk.end
                     addPreparedItem(
                         MediaItem.Builder()
                             .setMediaId(mediaId)
-                            .setUri(Uri.fromFile(File(segment.localUri)))
+                            .setUri(Uri.fromFile(segment))
                             .setMediaMetadata(
                                 MediaMetadata.Builder()
                                     .setTitle(displayTitle(currentBook?.title.orEmpty()))
-                                    .setArtist("BookFlow · ${plan.speakerLabel}")
+                                    .setArtist("Levtor · Voz de Android")
                                     .build(),
                             )
                             .build(),
@@ -207,26 +213,24 @@ class NarrationPlaybackService : MediaSessionService() {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                if (token != generationToken) return@launch
                 if (player.mediaItemCount == 0 || player.playbackState == Player.STATE_ENDED) {
                     failNarration(error)
                 } else {
                     CrashReporter.recordNonFatal(DiagnosticArea.NARRATION, error)
-                    updateState(
-                        NarrationPlaybackPhase.PLAYING,
-                        currentPlaybackOffset(),
-                        text.length,
-                        "Reproduciendo · reintentaremos preparar el próximo tramo",
-                    )
+                    // Keep playing buffered audio. The next transition will retry prefetch.
                 }
             } finally {
-                queueJob = null
+                if (token == generationToken) queueJob = null
             }
         }
+        queueJob?.start()
     }
 
     private fun addPreparedItem(item: MediaItem) {
         val wasEmpty = player.mediaItemCount == 0
         val hadEnded = player.playbackState == Player.STATE_ENDED
+        val resume = player.playWhenReady
         player.addMediaItem(item)
         when {
             wasEmpty -> {
@@ -236,7 +240,7 @@ class NarrationPlaybackService : MediaSessionService() {
             hadEnded -> {
                 if (player.hasNextMediaItem()) player.seekToNextMediaItem()
                 player.prepare()
-                if (autoContinue) player.play()
+                if (autoContinue && resume) player.play()
             }
         }
     }
@@ -248,46 +252,40 @@ class NarrationPlaybackService : MediaSessionService() {
     }
 
     private fun stopNarration() {
+        if (currentBook == null) return
         val offset = currentPlaybackOffset()
-        cancelPendingWork()
         persistOffset(offset)
-        player.stop()
-        player.clearMediaItems()
-        chunksByMediaId.clear()
-        activeChunk = null
         updateState(
             NarrationPlaybackPhase.PAUSED,
             offset,
             currentText?.length ?: 0,
-            "Narración detenida en ${progress(offset)}%.",
+            if (currentText == null) "Narración detenida." else "Narración detenida en ${progress(offset)}%.",
         )
+        resetSession()
         stopSelf()
     }
 
     private fun rewind(intent: Intent) {
-        val uri = intent.getStringExtra(EXTRA_URI) ?: currentBook?.uriString ?: return
+        val uri = intent.getStringExtra(EXTRA_URI) ?: return
         val active = currentBook?.uriString == uri
-        val total = if (active) currentText?.length ?: 0 else NarrationPlaybackStateHolder.state.value.totalChars
-        val currentOffset = if (active) currentPlaybackOffset() else store.loadNarrationOffset(uri)
-        val offset = rewindNarrationOffset(currentOffset)
-        if (active) {
-            cancelPendingWork()
-            player.stop()
-            player.clearMediaItems()
-            chunksByMediaId.clear()
-            activeChunk = null
-        }
-        nextChunkOffset = offset
+        val state = NarrationPlaybackStateHolder.state.value
+        val total = if (active) currentText?.length ?: 0 else state.takeIf { it.bookUri == uri }?.totalChars ?: 0
+        val offset = rewindNarrationOffset(if (active) currentPlaybackOffset() else store.loadNarrationOffset(uri))
+        if (active) resetSession()
         store.saveNarrationOffset(uri, offset)
-        NarrationPlaybackStateHolder.update(
-            NarrationPlaybackState(uri, offset, total, NarrationPlaybackPhase.PAUSED, "Retrocediste un tramo."),
-        )
-        if (active) stopSelf()
+        if (currentBook == null) {
+            NarrationPlaybackStateHolder.update(
+                NarrationPlaybackState(uri, offset, total, NarrationPlaybackPhase.PAUSED, "Retrocediste un tramo."),
+            )
+            stopSelf()
+        }
     }
 
     private fun currentPlaybackOffset(): Int {
-        val chunk = activeChunk ?: return NarrationPlaybackStateHolder.state.value.offset
-        val duration = player.duration.takeIf { it != C.TIME_UNSET } ?: 0L
+        val chunk = activeChunk ?: return checkpoint
+        if (player.playbackState == Player.STATE_ENDED) return chunk.end
+        val duration = player.duration
+        if (duration <= 0L) return checkpoint.coerceIn(chunk.start, chunk.end)
         return narrationOffsetForPlayback(chunk.start, chunk.end, player.currentPosition, duration)
     }
 
@@ -306,42 +304,50 @@ class NarrationPlaybackService : MediaSessionService() {
     }
 
     private fun finishBook(total: Int) {
-        autoContinue = false
         persistOffset(total)
         updateState(NarrationPlaybackPhase.COMPLETED, total, total, "Llegaste al final del libro.")
-        player.clearMediaItems()
-        chunksByMediaId.clear()
-        activeChunk = null
+        resetSession()
         stopSelf()
     }
 
-    private fun cancelPendingWork() {
+    private fun resetSession() {
+        generationToken += 1
+        autoContinue = false
         loadJob?.cancel()
         queueJob?.cancel()
         loadJob = null
         queueJob = null
-        generationToken += 1
-        autoContinue = false
+        activeChunk = null
+        currentText = null
+        currentBook = null
+        player.stop()
+        player.clearMediaItems()
+        chunksByMediaId.clear()
+        filesByMediaId.values.forEach { it.delete() }
+        filesByMediaId.clear()
+        synthesizer.close()
     }
 
     private fun persistOffset(offset: Int) {
-        currentBook?.let { store.saveNarrationOffset(it.uriString, offset) }
+        val book = currentBook ?: return
+        checkpoint = boundedNarrationOffset(offset, currentText?.length ?: 0)
+        ticksSinceSave = 0
+        store.saveNarrationOffset(book.uriString, checkpoint)
     }
 
-    private fun failNarration(error: Exception) {
-        autoContinue = false
+    private fun failNarration(error: Exception, area: DiagnosticArea = DiagnosticArea.NARRATION) {
         val offset = currentPlaybackOffset()
         persistOffset(offset)
-        CrashReporter.recordNonFatal(DiagnosticArea.NARRATION, error)
-        updateState(
-            NarrationPlaybackPhase.ERROR,
-            offset,
-            currentText?.length ?: 0,
-            "No pude iniciar la voz local. Inténtalo otra vez.",
-        )
-        player.clearMediaItems()
-        chunksByMediaId.clear()
-        activeChunk = null
+        CrashReporter.recordNonFatal(area, error)
+        val message = when {
+            error is LocalVoiceUnavailable ->
+                "Instala una voz en español sin conexión en los ajustes de texto a voz de Android y vuelve a intentarlo."
+            area == DiagnosticArea.TEXT_IMPORT -> "No pude leer el documento. Vuelve a abrirlo."
+            area == DiagnosticArea.PLAYBACK -> "No pude reproducir este tramo. Inténtalo otra vez."
+            else -> "La voz de Android no respondió. Vuelve a intentarlo."
+        }
+        updateState(NarrationPlaybackPhase.ERROR, offset, currentText?.length ?: 0, message)
+        resetSession()
         stopSelf()
     }
 
@@ -349,7 +355,7 @@ class NarrationPlaybackService : MediaSessionService() {
         NarrationPlaybackStateHolder.update(
             NarrationPlaybackState(
                 currentBook?.uriString,
-                offset.coerceIn(0, total.coerceAtLeast(0)),
+                boundedNarrationOffset(offset, total),
                 total.coerceAtLeast(0),
                 phase,
                 status,
@@ -361,12 +367,20 @@ class NarrationPlaybackService : MediaSessionService() {
 
     private val playbackListener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            val previous = activeChunk
+            if (!autoContinue) return
             val next = mediaItem?.mediaId?.let(chunksByMediaId::get) ?: return
-            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previous != null) {
-                persistOffset(previous.end)
-            }
             activeChunk = next
+            persistOffset(next.start)
+            // Retire played audio only after Media3 has switched to the new file.
+            val index = player.currentMediaItemIndex
+            if (index > 0) {
+                val retired = (0 until index).map { player.getMediaItemAt(it).mediaId }
+                player.removeMediaItems(0, index)
+                retired.forEach {
+                    chunksByMediaId.remove(it)
+                    filesByMediaId.remove(it)?.delete()
+                }
+            }
             if (player.isPlaying) publishLiveProgress()
             ensureQueue()
         }
@@ -397,7 +411,7 @@ class NarrationPlaybackService : MediaSessionService() {
             val text = currentText ?: return
             val completed = activeChunk?.end ?: currentPlaybackOffset()
             persistOffset(completed)
-            if (nextChunkOffset >= text.length && queueJob?.isActive != true) {
+            if (completed >= text.length) {
                 finishBook(text.length)
             } else if (autoContinue) {
                 updateState(
@@ -411,20 +425,7 @@ class NarrationPlaybackService : MediaSessionService() {
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            autoContinue = false
-            val offset = currentPlaybackOffset()
-            persistOffset(offset)
-            CrashReporter.recordNonFatal(DiagnosticArea.PLAYBACK, error)
-            updateState(
-                NarrationPlaybackPhase.ERROR,
-                offset,
-                currentText?.length ?: 0,
-                "No pude reproducir este tramo. Inténtalo otra vez.",
-            )
-            player.clearMediaItems()
-            chunksByMediaId.clear()
-            activeChunk = null
-            stopSelf()
+            if (autoContinue) failNarration(error, DiagnosticArea.PLAYBACK)
         }
     }
 
@@ -433,16 +434,18 @@ class NarrationPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
-        persistOffset(currentPlaybackOffset())
-        loadJob?.cancel()
-        queueJob?.cancel()
+        if (currentBook != null) {
+            val offset = currentPlaybackOffset()
+            persistOffset(offset)
+            updateState(NarrationPlaybackPhase.PAUSED, offset, currentText?.length ?: 0, "Narración en pausa.")
+        }
+        player.removeListener(playbackListener)
+        resetSession()
         progressJob?.cancel()
         serviceScope.cancel()
         mediaSession.release()
-        player.removeListener(playbackListener)
         player.release()
         enhancer?.release()
-        renderer.close()
         super.onDestroy()
     }
 

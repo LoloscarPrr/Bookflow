@@ -13,7 +13,7 @@ data class NarrationPlaybackState(
     val offset: Int = 0,
     val totalChars: Int = 0,
     val phase: NarrationPlaybackPhase = NarrationPlaybackPhase.IDLE,
-    val status: String = "Listo para narrar sin internet ni créditos.",
+    val status: String = "Listo para narrar con una voz local de Android.",
 )
 
 object NarrationPlaybackStateHolder {
@@ -24,10 +24,15 @@ object NarrationPlaybackStateHolder {
 
     fun restoreIfInactive(bookUri: String, offset: Int, totalChars: Int, status: String) {
         val current = mutableState.value
-        if (current.bookUri == bookUri && current.phase != NarrationPlaybackPhase.IDLE) return
+        // Browsing a second book must not replace a running or paused Media3 session.
+        if (current.phase == NarrationPlaybackPhase.PREPARING ||
+            current.phase == NarrationPlaybackPhase.PLAYING ||
+            current.phase == NarrationPlaybackPhase.PAUSED ||
+            (current.bookUri == bookUri && current.phase != NarrationPlaybackPhase.IDLE)
+        ) return
         mutableState.value = NarrationPlaybackState(
             bookUri = bookUri,
-            offset = offset.coerceIn(0, totalChars.coerceAtLeast(0)),
+            offset = boundedNarrationOffset(offset, totalChars),
             totalChars = totalChars.coerceAtLeast(0),
             phase = if (offset >= totalChars && totalChars > 0) {
                 NarrationPlaybackPhase.COMPLETED
@@ -60,6 +65,10 @@ fun rewindNarrationOffset(offset: Int, chunkSize: Int = NARRATION_CHUNK_SIZE): I
     require(chunkSize > 0)
     return (offset.coerceAtLeast(0) - chunkSize).coerceAtLeast(0)
 }
+
+/** During document loading, zero means unknown length, not the beginning of the book. */
+internal fun boundedNarrationOffset(offset: Int, total: Int): Int =
+    if (total > 0) offset.coerceIn(0, total) else offset.coerceAtLeast(0)
 
 fun narrationProgressPercent(offset: Int, totalChars: Int): Int {
     if (totalChars <= 0) return 0

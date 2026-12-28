@@ -1,12 +1,8 @@
-# Levtor initialization — 2026-12-26
+# Levtor initialization — 2026-12-28
 
-- Repository: LoloscarPrr/Bookflow
-- Working branch: feature/levtor-simplification
-- Base: audit/phase-1-1-safe-foundation at 22a07030882efcdb0888ab3fcbbacbbe65a23b48
-- Android applicationId: app.bookflow.reader; versionCode: 22; versionName: 0.2.0-alpha18; minSdk 26; targetSdk 35.
-- Blueprint: docs/BOOKFLOW_BLUEPRINT.md is historical BookFlow intent. Current explicit user decision supersedes its neural-AI and adaptive soundtrack requirements for Levtor.
-- Relevant modules: MainActivity.kt, NarrationPlaybackService.kt, OfflineNeuralVoiceRenderer.kt, RuleBasedSceneDirector.kt, app/build.gradle.kts, .github/workflows/android-debug.yml.
-- Baseline: GitHub Actions run 52018502487 PASS, including unit tests, APK assembly, package/signature verification and artifact upload. Physical device testing NOT RUN.
-- Persistence constraints: preserve package ID, signing certificate, saved book URI and narration offset, existing user data.
-- Scope: gradual migration to system TTS and user-controlled relaxing background audio; charcoal/graphite/gold theme. Avoid removing neural pipeline until replacement compiles and playback is tested.
-- Active spec: BF-CORE-003.
+- LoloscarPrr/Bookflow, feature/levtor-simplification, d65220454584e71442b8f5684c447d2498950b3e. Base for rollback is this commit.
+- app.bookflow.reader, 0.2.0-alpha18 (22), minSdk 26, target/compile 35, Media3 1.9.0. Preserve the canonical certificate documented in docs/SIGNING_PERSISTENTE.md.
+- Read AGENTS.md, TLC, docs/BOOKFLOW_BLUEPRINT.md, BF-CORE-003 and BF-NARRATION-001 through 003. The Levtor decision supersedes the original neural/scene requirements. Music remains out of scope.
+- GitHub Actions #80 (52019652170) PASS for unit tests, assembly, package, certificate and upload. The Android adapter was disconnected. NarrationPlaybackService still generated audio through RuleBasedSceneDirector and OfflineNeuralVoiceRenderer. Local Gradle/SDK UNAVAILABLE. Physical checks NOT RUN.
+- Inspect MainActivity, DocumentTextLoader, BookSessionStore, playback service/state, adapter, manifest, Gradle, workflow and tests. Preserve PDF/DOCX/TXT, URI permission, private per-URI offsets, audio preferences and sanitized diagnostics.
+- Risks include stop while loading (unknown length resets progress), stale callbacks, book switches, delayed prefetch, missing local voices and stale downloaded assets. Proposed spec BF-NARRATION-004 under BF-CORE-003.

@@ -229,6 +229,7 @@ private fun ReaderScreen(book: BookDocument, layout: BookFlowLayout, onBack: () 
     val controller = rememberNarrationController()
     val playback by NarrationPlaybackStateHolder.state.collectAsState()
     var loadedText by remember(book.uriString) { mutableStateOf(book.textContent) }
+    var textLength by remember(book.uriString) { mutableIntStateOf(0) }
     var loadStatus by remember(book.uriString) { mutableStateOf("Preparando libro…") }
     val audioPrefs = remember(appContext) { appContext.getSharedPreferences("bookflow_audio_settings", Context.MODE_PRIVATE) }
     var voiceSpeed by remember { mutableFloatStateOf(audioPrefs.getFloat("speed", 0.9f)) }
@@ -248,10 +249,11 @@ private fun ReaderScreen(book: BookDocument, layout: BookFlowLayout, onBack: () 
             val mapped = loader.offsetForPdfPage(book, page, full)
             if (mapped == null) pageMessage = "No se encontró texto narrable en esa página."
             else {
-                store.saveNarrationOffset(book.uriString, mapped)
                 NarrationPlaybackService.play(appContext, book, mapped, forceSeek = true)
-                pageMessage = "Narrando desde la página $page"
+                pageMessage = null
             }
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: Exception) {
             CrashReporter.recordNonFatal(DiagnosticArea.PDF_EXTRACTION, error)
             pageMessage = "No fue posible iniciar la narración en esa página."
@@ -264,14 +266,14 @@ private fun ReaderScreen(book: BookDocument, layout: BookFlowLayout, onBack: () 
     LaunchedEffect(book.uriString) {
         try {
             val text = loader.load(book)
-            val narratable = cleanNarratableText(text).takeIf { it.isNotBlank() }
+            textLength = withContext(Dispatchers.Default) { cleanNarratableText(text).length }
             loadedText = text.takeIf { it.isNotBlank() }
-            if (narratable == null) {
+            if (textLength == 0) {
                 loadStatus = "Este documento no contiene texto extraíble."
             } else {
-                val saved = store.loadNarrationOffset(book.uriString).coerceIn(0, narratable.length)
+                val saved = store.loadNarrationOffset(book.uriString).coerceIn(0, textLength)
                 loadStatus = "Listo para leer y escuchar."
-                NarrationPlaybackStateHolder.restoreIfInactive(book.uriString, saved, narratable.length, loadStatus)
+                NarrationPlaybackStateHolder.restoreIfInactive(book.uriString, saved, textLength, loadStatus)
             }
         } catch (error: CancellationException) {
             throw error
@@ -282,15 +284,14 @@ private fun ReaderScreen(book: BookDocument, layout: BookFlowLayout, onBack: () 
         }
     }
 
-    val narratable = loadedText?.let(::cleanNarratableText)?.takeIf { it.isNotBlank() }
     val isCurrent = playback.bookUri == book.uriString
     val phase = if (isCurrent) playback.phase else NarrationPlaybackPhase.IDLE
     val offset = if (isCurrent) playback.offset else store.loadNarrationOffset(book.uriString)
-    val total = if (isCurrent) playback.totalChars else narratable?.length ?: 0
+    val total = if (isCurrent && playback.totalChars > 0) playback.totalChars else textLength
     val progress = narrationProgressPercent(offset, total)
     val hasSegment = isCurrent && (controller?.mediaItemCount ?: 0) > 0
     val preparing = phase == NarrationPlaybackPhase.PREPARING
-    val canNarrate = narratable != null && controller != null && !preparing
+    val canNarrate = textLength > 0 && controller != null && !preparing
     val showStop = isCurrent && (preparing || phase == NarrationPlaybackPhase.PLAYING || hasSegment)
 
     fun primaryAction() {
@@ -328,7 +329,7 @@ private fun ReaderScreen(book: BookDocument, layout: BookFlowLayout, onBack: () 
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Narración local", fontWeight = FontWeight.SemiBold)
+                        Text("Voz de Android", fontWeight = FontWeight.SemiBold)
                         Text("$progress%")
                     }
                     LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())

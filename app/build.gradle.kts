@@ -45,6 +45,7 @@ android {
 
     defaultConfig {
         applicationId = "app.bookflow.reader"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 26
         targetSdk = 35
         versionCode = 22
@@ -52,7 +53,8 @@ android {
         buildConfigField("boolean", "FIREBASE_CONFIGURED", firebaseConfigured.toString())
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            abiFilters += if (project.hasProperty("levtorEmulator")) listOf("x86_64")
+                else listOf("arm64-v8a", "armeabi-v7a")
         }
     }
 
@@ -87,4 +89,6 @@ dependencies {
     implementation("com.google.firebase:firebase-crashlytics-ndk")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core:1.6.1")
 }

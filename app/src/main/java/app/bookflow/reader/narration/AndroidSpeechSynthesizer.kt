@@ -4,73 +4,85 @@ import android.content.Context
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import java.io.File
 import java.util.Locale
 import java.util.UUID
-import kotlin.coroutines.resume
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * Android system-TTS adapter for Levtor's incremental narration migration.
- * Synthesizes one passage into a local WAV file so the existing Media3 player
- * can retain its playback controls and offset handling.
- *
- * This adapter is not yet wired into NarrationPlaybackService.
- */
+internal class LocalVoiceUnavailable : IllegalStateException()
+
+/** Owned by the service on Main. Only Media3 plays audio or applies the user's speed. */
 internal class AndroidSpeechSynthesizer(context: Context) : AutoCloseable {
-    private val engine = TextToSpeech(context.applicationContext) { status ->
-        synchronized(this) {
-            initialized = status == TextToSpeech.SUCCESS
-            initializationFinished = true
-            pendingInit?.invoke(initialized)
-            pendingInit = null
-        }
-    }
-    private var initialized = false
-    private var initializationFinished = false
-    private var pendingInit: ((Boolean) -> Unit)? = null
+    private val appContext = context.applicationContext
+    private val lock = Mutex()
+    private var engine: TextToSpeech? = null
 
-    suspend fun synthesize(passage: String, destination: File, speed: Float = 1f): File {
-        require(passage.isNotBlank()) { "Cannot synthesize an empty passage." }
-        val ready = suspendCancellableCoroutine<Boolean> { continuation ->
-            synchronized(this) {
-                if (initializationFinished) continuation.resume(initialized)
-                else pendingInit = { success ->
-                    if (continuation.isActive) continuation.resume(success)
-                }
-            }
-            continuation.invokeOnCancellation {
-                synchronized(this) { pendingInit = null }
-            }
+    private suspend fun openEngine(): TextToSpeech {
+        // Some engines report a failure before the constructor returns.
+        val initialized = CompletableDeferred<Boolean>()
+        val tts = TextToSpeech(appContext) { initialized.complete(it == TextToSpeech.SUCCESS) }
+        engine = tts
+        if (withTimeoutOrNull(15_000L) { initialized.await() } != true) throw LocalVoiceUnavailable()
+        withContext(Dispatchers.IO) {
+            val voices = tts.voices.orEmpty().associateBy { it.name }
+            val selected = preferredVoice(
+                voices.values.map { it.description() }, tts.voice?.name, Locale.getDefault().country,
+            ) ?: throw LocalVoiceUnavailable()
+            if (tts.setVoice(voices.getValue(selected.name)) != TextToSpeech.SUCCESS ||
+                tts.voice?.description()?.isLocalSpanish != true
+            ) throw LocalVoiceUnavailable()
+            check(tts.setSpeechRate(1f) == TextToSpeech.SUCCESS)
         }
-        check(ready) { "Android TTS engine is unavailable." }
-        destination.parentFile?.mkdirs()
-        return suspendCancellableCoroutine { continuation ->
-            val utteranceId = UUID.randomUUID().toString()
-            engine.language = Locale.forLanguageTag("es-ES")
-            engine.setSpeechRate(speed.coerceIn(0.6f, 1.5f))
-            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+        return tts
+    }
+
+    suspend fun synthesize(passage: String, destination: File) = lock.withLock {
+        require(passage.isNotBlank() && passage.length <= TextToSpeech.getMaxSpeechInputLength())
+        try {
+            val tts = engine ?: openEngine()
+            val utterance = UUID.randomUUID().toString()
+            val finished = CompletableDeferred<Boolean>()
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String) = Unit
-                override fun onDone(id: String) {
-                    if (id == utteranceId && continuation.isActive) continuation.resume(destination)
+                override fun onDone(id: String) { if (id == utterance) finished.complete(true) }
+                @Deprecated("Required for older TTS engines")
+                override fun onError(id: String) { if (id == utterance) finished.complete(false) }
+                override fun onError(id: String, errorCode: Int) {
+                    if (id == utterance) finished.complete(false)
                 }
-                override fun onError(id: String) {
-                    if (id == utteranceId && continuation.isActive) {
-                        continuation.resumeWith(Result.failure(IllegalStateException("Android TTS synthesis failed.")))
-                    }
+                override fun onStop(id: String, interrupted: Boolean) {
+                    if (id == utterance) finished.complete(false)
                 }
-                override fun onError(id: String, errorCode: Int) = onError(id)
             })
-            continuation.invokeOnCancellation { engine.stop(); destination.delete() }
-            val result = engine.synthesizeToFile(passage, Bundle.EMPTY, destination, utteranceId)
-            if (result == TextToSpeech.ERROR && continuation.isActive) {
-                continuation.resumeWith(Result.failure(IllegalStateException("Android TTS refused the passage.")))
+            val success = withTimeoutOrNull(60_000L) {
+                withContext(Dispatchers.IO) {
+                    if (tts.voice?.description()?.isLocalSpanish != true) throw LocalVoiceUnavailable()
+                    tts.synthesizeToFile(passage, Bundle(), destination, utterance) == TextToSpeech.SUCCESS
+                } && finished.await()
             }
+            check(success == true)
+        } catch (error: Exception) {
+            // Includes cancellation, failed init and a missing callback. Retry with a fresh engine.
+            close()
+            throw error
         }
     }
+
+    private fun Voice.description() = SpeechVoice(
+        name, locale.language, locale.country, isNetworkConnectionRequired,
+        TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED in features.orEmpty(),
+    )
 
     override fun close() {
-        engine.stop()
-        engine.shutdown()
+        val tts = engine ?: return
+        engine = null
+        runCatching { tts.stop() }
+        runCatching { tts.shutdown() }
     }
 }
