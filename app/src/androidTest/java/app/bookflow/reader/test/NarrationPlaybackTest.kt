@@ -1,7 +1,10 @@
 package app.bookflow.reader.test
 
 import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.speech.tts.TextToSpeech
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.media3.session.MediaController
@@ -44,6 +47,10 @@ class NarrationPlaybackTest {
         // Never change the configured voice on a developer's own phone.
         assertEquals(instrumentation.context.packageName,
             Settings.Secure.getString(context.contentResolver, "tts_default_synth"))
+        val engine = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
+            .setPackage(instrumentation.context.packageName)
+        val services = context.packageManager.queryIntentServices(engine, PackageManager.MATCH_DEFAULT_ONLY)
+        assertEquals("Test engine must be discoverable before playback", 1, services.size)
         val text = "¡Qué día más frío! Vamos a leer. ".repeat(250).trim()
         fun fixture(name: String): BookDocument {
             val file = File(context.cacheDir, name).apply { writeText(text) }
